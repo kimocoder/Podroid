@@ -65,7 +65,12 @@ class ZrleDecoder {
         inflater.reset()
         remaining = 0
         inputStream = null
+        zi.reset()
     }
+
+    // Wrap the inflater so tile-level code just calls readByte()/readBytes().
+    // Persistent instance to avoid 16KB allocation per rectangle.
+    private val zi = ZInput(inflater)
 
     /**
      * Decodes one ZRLE-encoded rectangle into [target].
@@ -92,9 +97,6 @@ class ZrleDecoder {
         remaining = compLen
         inputStream = din
 
-        // Wrap the inflater so tile-level code just calls readByte()/readBytes().
-        val zi = ZInput(inflater)
-
         // Tile loop: 64x64 tiles in row-major order.
         var ty = 0
         while (ty < h) {
@@ -102,30 +104,33 @@ class ZrleDecoder {
             var tx = 0
             while (tx < w) {
                 val tw = minOf(64, w - tx)
-                decodeTile(zi, x + tx, y + ty, tw, th, target, stride)
+                decodeTile(zi, (y + ty) * stride + (x + tx), tw, th, target, stride)
                 tx += 64
             }
             ty += 64
         }
     }
 
-    private fun decodeTile(zi: ZInput, tx: Int, ty: Int, tw: Int, th: Int, target: IntArray, stride: Int) {
+    private fun decodeTile(zi: ZInput, tileRowBase: Int, tw: Int, th: Int, target: IntArray, stride: Int) {
         val subenc = zi.readByte()
         when {
             subenc == 0 -> {
                 // Raw: tw*th CPIXELs.
+                var rowBase = tileRowBase
                 for (row in 0 until th) {
-                    val base = (ty + row) * stride + tx
                     for (col in 0 until tw) {
-                        target[base + col] = zi.readCpixel()
+                        target[rowBase + col] = zi.readCpixel()
                     }
+                    rowBase += stride
                 }
             }
             subenc == 1 -> {
                 // Solid: 1 CPIXEL, fill the whole tile.
                 val color = zi.readCpixel()
+                var rowBase = tileRowBase
                 for (row in 0 until th) {
-                    java.util.Arrays.fill(target, (ty + row) * stride + tx, (ty + row) * stride + tx + tw, color)
+                    java.util.Arrays.fill(target, rowBase, rowBase + tw, color)
+                    rowBase += stride
                 }
             }
             subenc in 2..16 -> {
@@ -137,8 +142,10 @@ class ZrleDecoder {
                     n <= 4 -> 2
                     else -> 4
                 }
+                val mask = (1 shl bitsPerIndex) - 1
+                val firstShift = 8 - bitsPerIndex
+                var rowBase = tileRowBase
                 for (row in 0 until th) {
-                    val base = (ty + row) * stride + tx
                     // Each row is bit-packed, byte-aligned.
                     var col = 0
                     var accumByte = 0
@@ -148,36 +155,38 @@ class ZrleDecoder {
                             accumByte = zi.readByte()
                             bitsInAccum = 8
                         }
-                        val idx = (accumByte ushr (8 - bitsPerIndex)) and ((1 shl bitsPerIndex) - 1)
+                        val idx = (accumByte ushr firstShift) and mask
                         accumByte = (accumByte shl bitsPerIndex) and 0xFF
                         bitsInAccum -= bitsPerIndex
                         // bitsPerIndex rounds up, so the index space can exceed n
                         // when n is not a power of two.
                         if (idx >= n) throw IOException("ZRLE: packed palette index $idx >= $n")
-                        target[base + col] = palette[idx]
+                        target[rowBase + col] = palette[idx]
                         col++
                     }
-                    // Discard any padding bits at end of row (bitsInAccum may be > 0 but
-                    // we already read the full byte; nothing extra to consume).
+                    rowBase += stride
                 }
             }
             subenc == 128 -> {
                 // Plain RLE: sequence of runs until tile is full.
                 val total = tw * th
                 var filled = 0
+                var currRowBase = tileRowBase
+                var currCol = 0
                 while (filled < total) {
                     val color = zi.readCpixel()
                     var runLen = zi.readRunLength()
                     if (filled + runLen > total) throw IOException("ZRLE: plain RLE run overruns tile ($filled+$runLen > $total)")
-                    var currRow = filled / tw
-                    var currCol = filled % tw
                     filled += runLen
                     while (runLen > 0) {
                         val n = minOf(runLen, tw - currCol)
-                        java.util.Arrays.fill(target, (ty + currRow) * stride + tx + currCol, (ty + currRow) * stride + tx + currCol + n, color)
+                        java.util.Arrays.fill(target, currRowBase + currCol, currRowBase + currCol + n, color)
                         runLen -= n
-                        currRow++
-                        currCol = 0
+                        currCol += n
+                        if (currCol == tw) {
+                            currRowBase += stride
+                            currCol = 0
+                        }
                     }
                 }
             }
@@ -187,13 +196,20 @@ class ZrleDecoder {
                 val palette = IntArray(n) { zi.readCpixel() }
                 val total = tw * th
                 var filled = 0
+                var currRowBase = tileRowBase
+                var currCol = 0
                 while (filled < total) {
                     val indexByte = zi.readByte()
                     if (indexByte and 0x80 == 0) {
                         // Single pixel.
                         if (indexByte >= n) throw IOException("ZRLE: palette RLE index $indexByte >= $n")
-                        target[(ty + filled / tw) * stride + (tx + filled % tw)] = palette[indexByte]
+                        target[currRowBase + currCol] = palette[indexByte]
                         filled++
+                        currCol++
+                        if (currCol == tw) {
+                            currRowBase += stride
+                            currCol = 0
+                        }
                     } else {
                         // Run of palette[index & 0x7F].
                         val idx = indexByte and 0x7F
@@ -201,15 +217,16 @@ class ZrleDecoder {
                         val color = palette[idx]
                         var runLen = zi.readRunLength()
                         if (filled + runLen > total) throw IOException("ZRLE: palette RLE run overruns tile ($filled+$runLen > $total)")
-                        var currRow = filled / tw
-                        var currCol = filled % tw
                         filled += runLen
                         while (runLen > 0) {
                             val chunk = minOf(runLen, tw - currCol)
-                            java.util.Arrays.fill(target, (ty + currRow) * stride + tx + currCol, (ty + currRow) * stride + tx + currCol + chunk, color)
+                            java.util.Arrays.fill(target, currRowBase + currCol, currRowBase + currCol + chunk, color)
                             runLen -= chunk
-                            currRow++
-                            currCol = 0
+                            currCol += chunk
+                            if (currCol == tw) {
+                                currRowBase += stride
+                                currCol = 0
+                            }
                         }
                     }
                 }
@@ -227,6 +244,11 @@ class ZrleDecoder {
         private val buf = ByteArray(16384)
         private var pos = 0
         private var avail = 0
+
+        fun reset() {
+            pos = 0
+            avail = 0
+        }
 
         private fun fill() {
             while (avail == 0) {
@@ -252,7 +274,7 @@ class ZrleDecoder {
         }
 
         fun readByte(): Int {
-            fill()
+            if (avail == 0) fill()
             return buf[pos++].toInt().also { avail-- } and 0xFF
         }
 

@@ -1,3 +1,6 @@
 ## 2025-05-15 - ZRLE Decoder Optimization
 **Learning:** On mobile ARM architectures (Android), graphics decoding performance is heavily impacted by JVM/Native transition overhead and inefficient pixel-by-pixel loops. Increasing zlib buffers to 16KB and leveraging `java.util.Arrays.fill` (which maps to native `memset`) provides significant speedups. Additionally, avoiding integer division and modulo in tight loops by using incremental counters prevents CPU-intensive arithmetic bottlenecks.
 **Action:** Always look for bulk memory operations (like `Arrays.fill`) and fast-path buffer reads when dealing with stream-based decoding. Ensure zlib-related buffers are at least 16KB to minimize JNI overhead.
+## 2025-05-15 - VNC and ZRLE Arithmetic Optimization
+**Learning:** Strength reduction in pixel processing loops (replacing division, modulo, and repeated multiplications with incremental addition) yields significant performance gains on ARM processors. For instance, integer division can cost 20-80 cycles compared to 1 cycle for addition. Promoting stateful helper classes (like `ZInput`) to persistent members reduces GC churn by reusing large (16KB) buffers.
+**Action:** Always prefer incremental row-base tracking and column counters over coordinate-based arithmetic in hot graphics loops. Reuse buffers for stream decoders to minimize allocation overhead.
